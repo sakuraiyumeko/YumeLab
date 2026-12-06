@@ -102,6 +102,48 @@ class TestDevices(unittest.TestCase):
         with self.assertRaises(ValueError):
             LightSensor(self.hw, pin=27, dark_raw=1000, bright_raw=1000)
 
+    def test_light_sensor_log_curve_photodiode(self):
+        mock_adc = MagicMock()
+        mock_adc.read_u16.return_value = 780
+
+        with patch.object(hardware, "ADC", return_value=mock_adc), \
+             patch.object(hardware, "Pin", return_value=MagicMock()):
+            sensor = LightSensor(
+                self.hw,
+                pin=26,
+                device_id="sensor.light",
+                dark_raw=780,
+                bright_raw=65535,
+                curve="log",
+            )
+
+            # Fully covered photodiode (760~800 raw) reads as darkness
+            mock_adc.read_u16.return_value = 780
+            sensor.update()
+            self.assertEqual(sensor.read("brightness"), 0.0)
+
+            mock_adc.read_u16.return_value = 800
+            sensor.update()
+            self.assertLessEqual(sensor.read("brightness"), 1.0)
+
+            # Normal indoor light (raw ~6100) lands mid-scale instead of ~8%
+            mock_adc.read_u16.return_value = 6100
+            sensor.update()
+            self.assertAlmostEqual(sensor.read("brightness"), 46.4, delta=0.2)
+
+            # Full scale clips at 100%
+            mock_adc.read_u16.return_value = 65535
+            sensor.update()
+            self.assertEqual(sensor.read("brightness"), 100.0)
+
+            # Below the dark point stays at 0%
+            mock_adc.read_u16.return_value = 700
+            sensor.update()
+            self.assertEqual(sensor.read("brightness"), 0.0)
+
+            with self.assertRaises(ValueError):
+                LightSensor(self.hw, pin=27, dark_raw=780, bright_raw=65535, curve="gamma")
+
     def test_pwm_output_actuator(self):
         mock_pwm = MagicMock()
         duty_holder = [0]

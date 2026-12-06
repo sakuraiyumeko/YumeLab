@@ -44,6 +44,44 @@ class Device:
         pass
 
 
+class PropertyBacked(Device):
+    """
+    Device base that derives read()/write() from the `properties` declaration.
+
+    Subclasses only deal with values and hardware effects:
+      - _read_value(name)        returns the current value (default: cached value)
+      - _write_value(name, val)   applies the value    (default: cache only)
+    Property-name validation, read/write permission checks and the protocol
+    error strings all live here, so they can never drift between devices.
+    """
+
+    def __init__(self):
+        self._values = {}
+
+    def read(self, property_name):
+        self._check_property(property_name, "readable", "PROPERTY_WRITE_ONLY")
+        return self._read_value(property_name)
+
+    def write(self, property_name, value):
+        self._check_property(property_name, "writable", "PROPERTY_READ_ONLY")
+        self._write_value(property_name, value)
+        # Report back the effective value (e.g. TOGGLE, PWM quantisation).
+        return self._read_value(property_name)
+
+    def _check_property(self, property_name, flag, error_prefix):
+        spec = self.properties.get(property_name)
+        if spec is None:
+            raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
+        if not spec.get(flag):
+            raise ValueError("{}: {}".format(error_prefix, property_name))
+
+    def _read_value(self, property_name):
+        return self._values.get(property_name)
+
+    def _write_value(self, property_name, value):
+        self._values[property_name] = value
+
+
 class DeviceRegistry:
     """
     Central registry for devices.

@@ -21,6 +21,10 @@ from typing import Dict, Optional
 PICO_DIR = Path(__file__).resolve().parent.parent / "YumeCore" / "PICO"
 _CACHED_PICO_MODS: Optional[Dict[str, types.ModuleType]] = None
 
+# Photodiode calibration (must stay in sync with YumeCore/PICO/main.py)
+SIM_LIGHT_DARK_RAW = 780
+SIM_LIGHT_BRIGHT_RAW = 65535
+
 
 class _SimPin:
     IN = 0
@@ -73,12 +77,13 @@ class _SimADC:
             raw = int(voltage * 65535 / 3.3)
             return max(0, min(65535, raw))
 
-        # External GPIO 26 light sensor ADC
+        # External GPIO 26 photodiode light sensor: invert the firmware log curve
         pin_id = getattr(self.channel_or_pin, "pin_id", self.channel_or_pin)
         if pin_id == 26:
             pct = max(0.0, min(100.0, self.env_state["ambient_light_pct"]))
-            raw = int(1040 + (pct / 100.0) * (65535 - 1040))
-            return max(0, min(65535, raw))
+            ratio = SIM_LIGHT_BRIGHT_RAW / SIM_LIGHT_DARK_RAW
+            raw = SIM_LIGHT_DARK_RAW * (ratio ** (pct / 100.0))
+            return max(0, min(65535, int(raw)))
 
         return 32768
 
@@ -115,6 +120,7 @@ def _load_pico_modules() -> Dict[str, types.ModuleType]:
         "hardware",
         "devices",
         "sensors",
+        "declarative",
         "actuators",
         "buzzer",
         "events",
@@ -139,6 +145,7 @@ def _load_pico_modules() -> Dict[str, types.ModuleType]:
             "hardware": importlib.import_module("hardware"),
             "devices": importlib.import_module("devices"),
             "sensors": importlib.import_module("sensors"),
+            "declarative": importlib.import_module("declarative"),
             "actuators": importlib.import_module("actuators"),
             "buzzer": importlib.import_module("buzzer"),
             "events": importlib.import_module("events"),
@@ -204,7 +211,7 @@ class SimulatedPicoNode:
         self.led = mods["actuators"].LED(self.hardware, pin="LED", device_id="led", initial="OFF")
         self.registry.register(self.led)
 
-        self.temp_sensor = mods["sensors"].TemperatureSensor(
+        self.temp_sensor = mods["declarative"].make_temperature_sensor(
             self.hardware,
             device_id="sensor.temperature",
             event_bus=self.events,
@@ -216,6 +223,9 @@ class SimulatedPicoNode:
             self.hardware,
             pin=26,
             device_id="sensor.light",
+            dark_raw=SIM_LIGHT_DARK_RAW,
+            bright_raw=SIM_LIGHT_BRIGHT_RAW,
+            curve="log",
             event_bus=self.events,
             deadband=1.0,
         )

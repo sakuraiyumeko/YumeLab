@@ -16,7 +16,8 @@ from transport import Transport
 from protocol import parse_request, make_response
 from hardware import HardwareManager
 from devices import DeviceRegistry
-from sensors import TemperatureSensor, LightSensor
+from sensors import LightSensor
+from declarative import make_temperature_sensor
 from actuators import LED, PWMOutput
 from buzzer import PassiveBuzzer, ActiveBuzzer
 from events import EventBus
@@ -115,9 +116,8 @@ def main():
         led = None
 
     try:
-        temp_sensor = TemperatureSensor(
+        temp_sensor = make_temperature_sensor(
             hardware,
-            device_id="sensor.temperature",
             event_bus=events,
             deadband=0.1
         )
@@ -131,6 +131,9 @@ def main():
             hardware,
             pin=26,
             device_id="sensor.light",
+            dark_raw=780,
+            bright_raw=65535,
+            curve="log",
             event_bus=events,
             deadband=1.0
         )
@@ -147,14 +150,14 @@ def main():
         desk_lamp = None
 
     try:
-        passive_buzzer = PassiveBuzzer(hardware, pin=16, device_id="actuator.buzzer.passive")
+        passive_buzzer = PassiveBuzzer(hardware, pin=2, device_id="actuator.buzzer.passive")
         registry.register(passive_buzzer)
     except Exception as exc:
         print("[WARN] Failed to register PassiveBuzzer:", exc)
         passive_buzzer = None
 
     try:
-        active_buzzer = ActiveBuzzer(hardware, pin=17, device_id="actuator.buzzer.active", initial="OFF")
+        active_buzzer = ActiveBuzzer(hardware, pin=6, device_id="actuator.buzzer.active", initial="OFF")
         registry.register(active_buzzer)
     except Exception as exc:
         print("[WARN] Failed to register ActiveBuzzer:", exc)

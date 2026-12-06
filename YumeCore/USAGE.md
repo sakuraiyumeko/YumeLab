@@ -28,7 +28,8 @@ PC 端 (Python 3)               Pico 端 (MicroPython)
 │ host.py (YumeCore)   │       │ controller.py        │
 │ transport.py (Serial)│ <===> │ services (dev/app/fs)│
 │ protocol.py          │  CDC  │ devices / sensors    │
-└──────────────────────┘       │ hardware & transport │
+└──────────────────────┘       │ declarative          │
+                               │ hardware & transport │
                                └──────────────────────┘
 ```
 
@@ -56,8 +57,9 @@ PC 端 (Python 3)               Pico 端 (MicroPython)
 ├── transport.py         # CDC 传输层
 ├── protocol.py          # 协议编解码
 ├── hardware.py          # 硬件管理器
-├── devices.py           # 设备抽象与注册表
-├── sensors.py           # 传感器设备集合
+├── devices.py           # 设备基类（Device / PropertyBacked）与注册表
+├── sensors.py           # 传感器设备集合（模拟/数字/光敏）
+├── declarative.py       # 声明式传感器（Sensor / make_temperature_sensor）
 ├── actuators.py         # 执行器设备集合
 ├── events.py            # 进程内事件总线
 ├── device_service.py    # 通用设备服务
@@ -79,6 +81,22 @@ PC 端 (Python 3)               Pico 端 (MicroPython)
   mpremote connect COM7 fs cp -r PICO/* :
   ```
 - **方式 C（Thonny IDE）**：打开 Thonny，连接 Pico，将 `PICO` 目录下的文件拖入 Pico 设备文件树中。
+- **方式 D（本仓库自带的串口接口，可脚本化批量校验）**：
+  ```python
+  import sys, os, json
+  sys.path.insert(0, "YumeCore/PC")
+  from interface import PicoInterface
+
+  pico = PicoInterface("COM7")
+  for local, remote in [
+      ("YumeCore/PICO/main.py", "/main.py"),                          # 以此类推，建议 main.py 最后传
+      ("YumeCore/PICO/applications/thermal.py", "/applications/thermal.py"),
+  ]:
+      pico.write_file(local, remote)
+      size = json.loads(pico.request("FS_STAT", pico.encode(remote)))["size"]
+      assert size == os.path.getsize(local), remote
+  ```
+  在 Pico 仍在跑旧固件的情况下也能用（FS_* 与设备命令共用同一条链路，传完再 `reboot`），适合“改完立刻上机验证”。
 
 上传完成后，重新插拔 Pico 或发送软复位，Pico 即可自动运行 `main.py`。
 
@@ -264,8 +282,53 @@ YumeCore 最大的设计亮点是**插件化与开闭原则**。新增传感器�
 
 ### 5.1 如何新增一个硬件外设/传感器
 
-（注：当前系统已内置了一个基于 `AnalogSensor` 扩展出的光敏传感器 `LightSensor`，可在 `PICO/sensors.py` 查看参考实现。）
-下面以自定义新传感器（例如距离/声音传感器，连接在 GPIO 27 / ADC1）为例：
+#### 声明式（推荐，简单单通道传感器）
+
+`PICO/declarative.py` 提供了 `Sensor`：一次采样 → 解码 → 缓存 → 超 deadband 发事件，全部由基类完成。新增一个「模拟输入 → 线性换算 → 事件上报」的传感器只要写一个工厂函数（以 GPIO 27 上的距离传感器为例，约 20 行）：
+
+```python
+from declarative import Sensor
+
+def make_distance_sensor(hardware, event_bus=None, pin=27):
+    device_id = "sensor.distance.{}".format(pin)
+    return Sensor(
+        device_id=device_id,
+        device_type="distance_sensor",
+        properties={
+            "value": {"readable": True, "writable": False, "unit": "cm"},
+            "raw": {"readable": True, "writable": False, "unit": "u16"},
+        },
+        hardware=hardware,
+        setup=lambda hw: hw.create_adc(pin, owner=device_id),
+        teardown=lambda: hardware.release_pin(pin),
+        sample=lambda adc: adc.read_u16(),
+        decode=lambda raw: round(100.0 * 65535 / max(raw, 1), 1),  # 你的换算
+        event_bus=event_bus,
+        deadband=0.5,
+    )
+```
+
+在 `main.py` 的装配阶段注册即可（`event_topic` 默认是 `<device_id>.changed`，`deadband=None` 表示每次采样都发事件）：
+
+```python
+distance = make_distance_sensor(hardware, event_bus=events)
+registry.register(distance)
+```
+
+现有的 RP2040 片内温度传感器就是这条路子：`PICO/declarative.py` 里的 `make_temperature_sensor()`。
+
+#### 手写设备类（有状态机 / 多寄存器 / 独占资源时）
+
+`PropertyBacked` 已经把属性名校验、读写权限和错误串都做掉了，子类只要实现取值与落地动作：`_read_value(name)` 与 `_write_value(name, value)`。`PassiveBuzzer`（音符队列）、`ActiveBuzzer`（摩尔斯状态机）、`LightSensor`（对数标定）仍然是手写类，因为它们的核心逻辑不是「采一次样」。
+
+> **光敏传感器标定**：内置 `LightSensor` 支持 `dark_raw` / `bright_raw` / `curve` 三个参数：
+> - `curve="linear"`（默认）：`(raw - dark_raw) / (bright_raw - dark_raw) * 100`
+> - `curve="log"`：`100 * ln(raw / dark_raw) / ln(bright_raw / dark_raw)`，适合光敏二极管这类室内读数远低于满量程的传感器。
+>
+> 当前固件（`PICO/main.py`）使用光敏二极管标定 `dark_raw=780, bright_raw=65535, curve="log"`：遮光（760~800）→ 0%，室内常规（约 6100）→ 约 46%，满量程（65535 / 3.3V）→ 100%。
+> 若更换传感器，只需修改这三个参数，无需改动应用层。
+
+若从零写一个 `Device` 子类，仍按下面的完整形态实现（`read` / `write` / `update` / `deinit`）：
 
 1. **编写设备类**（在 `sensors.py` 或你自建的模块中）：
    ```python
@@ -312,6 +375,8 @@ YumeCore 最大的设计亮点是**插件化与开闭原则**。新增传感器�
    无需修改协议文件或 PC 代码，在 PC 端运行 `interface.py`：
    - 输入 `devices` 会立即看到 `sensor.light`。
    - 输入 `device read sensor.light level` 即可直接读取光照百分比！
+
+
 
 ---
 

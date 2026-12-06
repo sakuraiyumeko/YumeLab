@@ -58,6 +58,16 @@
 
 ---
 
+- [x] **Phase 9: 设备层精简（PropertyBacked 与声明式 Sensor）**
+  - [x] 实现 `PICO/devices.py` 的 `PropertyBacked`：`read()` / `write()` 由 `properties` 声明自动实现，属性名校验与 `UNKNOWN_PROPERTY:` / `PROPERTY_READ_ONLY:` / `PROPERTY_WRITE_ONLY:` 错误串统一
+  - [x] `sensors.py` 的 `AnalogSensor` / `DigitalInputSensor` / `LightSensor` 与 `actuators.py` 的 `LED` / `DigitalOutput` / `PWMOutput` 改为继承 `PropertyBacked`，删除各自的 `read` / `write` 分发样板
+  - [x] 实现 `PICO/declarative.py`：声明式 `Sensor`（`setup` / `sample` / `decode` / `teardown`、deadband 事件上报）与 `make_temperature_sensor()`
+  - [x] `main.py` 与 `workstation/sim_pico.py` 改用 `make_temperature_sensor()`；`TemperatureSensor` 降级为兼容包装保留一个版本
+  - [x] 协议、错误串、设备属性表零变化；片内温度读数与旧实现逐位一致
+  - [x] 单元测试全绿（`YumeCore/tests` 44 项、`workstation/test_workstation.py` 16 项），并对真实 Pico 验证读写与事件链路
+
+---
+
 ## 20 项验收标准核对表
 
 1. [x] PC 与 Pico 间 USB CDC 正常通信，无乱码。

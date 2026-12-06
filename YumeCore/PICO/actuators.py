@@ -2,9 +2,12 @@
 YumeCore Actuators.
 Implements actuator devices (LED, DigitalOutput, PWMOutput).
 Actuators operate hardware on command; they make no policy decisions.
+
+Property validation and read-back live in PropertyBacked (devices.py); these
+classes only translate values into pin/PWM calls.
 """
 
-from devices import Device
+from devices import PropertyBacked
 
 try:
     from machine import Pin, PWM
@@ -13,7 +16,26 @@ except ImportError:
     PWM = None
 
 
-class LED(Device):
+ON_VALUES = ("ON", "1", "TRUE", "HIGH")
+OFF_VALUES = ("OFF", "0", "FALSE", "LOW")
+
+
+def apply_binary_state(pin_obj, value):
+    """
+    Drives a pin from a textual/logical state (ON/OFF/TOGGLE and aliases).
+    """
+    val_str = str(value).upper()
+    if val_str in ON_VALUES:
+        pin_obj.value(1)
+    elif val_str in OFF_VALUES:
+        pin_obj.value(0)
+    elif val_str == "TOGGLE":
+        pin_obj.value(0 if pin_obj.value() else 1)
+    else:
+        raise ValueError("INVALID_VALUE: Expected ON/OFF/TOGGLE, got {}".format(value))
+
+
+class LED(PropertyBacked):
     """
     LED actuator (defaults to board LED, can be mapped to any pin).
     """
@@ -21,6 +43,7 @@ class LED(Device):
     device_type = "led"
 
     def __init__(self, hardware, pin="LED", device_id="led", initial="OFF"):
+        super().__init__()
         self.device_id = device_id
         self.hardware = hardware
         self.pin = pin
@@ -34,40 +57,24 @@ class LED(Device):
 
         self.write("state", initial)
 
-    def read(self, property_name):
-        if property_name == "state":
-            val = self._pin_obj.value()
-            return "ON" if val else "OFF"
-        raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
+    def _read_value(self, property_name):
+        return "ON" if self._pin_obj.value() else "OFF"
 
-    def write(self, property_name, value):
-        if property_name != "state":
-            raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
-
-        val_str = str(value).upper()
-        if val_str in ("ON", "1", "TRUE", "HIGH"):
-            self._pin_obj.value(1)
-        elif val_str in ("OFF", "0", "FALSE", "LOW"):
-            self._pin_obj.value(0)
-        elif val_str == "TOGGLE":
-            current = self._pin_obj.value()
-            self._pin_obj.value(0 if current else 1)
-        else:
-            raise ValueError("INVALID_VALUE: Expected ON/OFF/TOGGLE, got {}".format(value))
-
-        return self.read("state")
+    def _write_value(self, property_name, value):
+        apply_binary_state(self._pin_obj, value)
 
     def deinit(self):
         self.hardware.release_pin(self.pin)
 
 
-class DigitalOutput(Device):
+class DigitalOutput(PropertyBacked):
     """
     General digital output on a GPIO pin.
     """
     device_type = "digital_output"
 
     def __init__(self, hardware, pin, device_id=None, initial="OFF"):
+        super().__init__()
         self.device_id = device_id or "actuator.digital.{}".format(pin)
         self.hardware = hardware
         self.pin = pin
@@ -80,39 +87,24 @@ class DigitalOutput(Device):
         self._pin_obj = hardware.create_pin(pin, mode=mode, owner=self.device_id)
         self.write("state", initial)
 
-    def read(self, property_name):
-        if property_name == "state":
-            return "ON" if self._pin_obj.value() else "OFF"
-        raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
+    def _read_value(self, property_name):
+        return "ON" if self._pin_obj.value() else "OFF"
 
-    def write(self, property_name, value):
-        if property_name != "state":
-            raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
-
-        val_str = str(value).upper()
-        if val_str in ("ON", "1", "TRUE", "HIGH"):
-            self._pin_obj.value(1)
-        elif val_str in ("OFF", "0", "FALSE", "LOW"):
-            self._pin_obj.value(0)
-        elif val_str == "TOGGLE":
-            current = self._pin_obj.value()
-            self._pin_obj.value(0 if current else 1)
-        else:
-            raise ValueError("INVALID_VALUE: Expected ON/OFF/TOGGLE, got {}".format(value))
-
-        return self.read("state")
+    def _write_value(self, property_name, value):
+        apply_binary_state(self._pin_obj, value)
 
     def deinit(self):
         self.hardware.release_pin(self.pin)
 
 
-class PWMOutput(Device):
+class PWMOutput(PropertyBacked):
     """
     General PWM output on a GPIO pin.
     """
     device_type = "pwm_output"
 
     def __init__(self, hardware, pin, device_id=None, freq=1000, duty=0):
+        super().__init__()
         self.device_id = device_id or "actuator.pwm.{}".format(pin)
         self.hardware = hardware
         self.pin = pin
@@ -125,27 +117,22 @@ class PWMOutput(Device):
         duty_u16 = int(max(0.0, min(100.0, float(duty))) * 65535 / 100)
         self._pwm = hardware.create_pwm(pin, freq=freq, duty_u16=duty_u16, owner=self.device_id)
 
-    def read(self, property_name):
+    def _read_value(self, property_name):
         if property_name == "duty":
             return round(self._pwm.duty_u16() * 100 / 65535, 2)
-        elif property_name == "frequency":
-            return self._pwm.freq()
-        raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
+        return self._pwm.freq()
 
-    def write(self, property_name, value):
+    def _write_value(self, property_name, value):
         if property_name == "duty":
             duty_val = float(value)
             if not 0.0 <= duty_val <= 100.0:
                 raise ValueError("INVALID_DUTY: Must be 0..100")
             self._pwm.duty_u16(int(duty_val * 65535 / 100))
-            return self.read("duty")
-        elif property_name == "frequency":
+        else:
             freq_val = int(value)
             if freq_val <= 0:
                 raise ValueError("INVALID_FREQ: Must be > 0")
             self._pwm.freq(freq_val)
-            return self.read("frequency")
-        raise ValueError("UNKNOWN_PROPERTY: {}".format(property_name))
 
     def deinit(self):
         self.hardware.release_pin(self.pin)
