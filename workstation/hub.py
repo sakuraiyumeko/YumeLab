@@ -5,13 +5,22 @@ Connects to either a physical Pico via YumeCore `SerialTransport` or the
 pure-software `SimulatedPicoNode`, continuously polls device/app states into
 `StateStore` (`state/snapshot.json`), manages workstation scene modes, and
 dispatches commands safely across threads.
+
+Hot-plug support:
+- The serial node may be unplugged and re-plugged at any time. I/O failures on
+  the polling or command path mark the node offline (keeping the last snapshot
+  so the HUD does not jump) and a background reconnect loop keeps probing for
+  the node until it returns, so the web server never needs a restart.
+- `connect()` / `disconnect()` switch between the simulated node and a
+  physical port at runtime; the caller never has to restart the process.
 """
 
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 PC_DIR = Path(__file__).resolve().parent.parent / "YumeCore" / "PC"
@@ -22,6 +31,12 @@ from host import YumeCore  # noqa: E402
 from buzzer_piano import BuzzerPlayer  # noqa: E402
 from workstation.sim_pico import SimulatedPicoNode, SimulatedTransport  # noqa: E402
 from workstation.state_store import StateStore  # noqa: E402
+
+try:
+    # Module-level name so tests can patch `workstation.hub.list_ports.comports`
+    from serial.tools import list_ports
+except Exception:  # pragma: no cover - pyserial is required for real nodes
+    list_ports = None
 
 
 SCENE_MODES: Dict[str, Dict[str, Any]] = {
@@ -62,6 +77,70 @@ SCENE_MODES: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Connection lifecycle states exposed to the HUD
+STATE_CONNECTED = "connected"
+STATE_CONNECTING = "connecting"
+STATE_DISCONNECTED = "disconnected"
+STATE_RECONNECTING = "reconnecting"
+
+PORT_SCAN_TTL = 1.5          # seconds to cache serial port enumeration
+RECONNECT_BASE_DELAY = 0.5   # first retry delay after losing the node
+RECONNECT_MAX_DELAY = 5.0    # retry delay ceiling
+POLL_FAILURE_THRESHOLD = 2   # consecutive poll failures before declaring the node lost
+INTERACTIVE_GRACE = 0.5      # keep polling paused briefly after an interactive command ends
+
+PICO_VID = 0x2E8A            # Raspberry Pi vendor id
+PICO_KEYWORDS = ("pico", "micropython", "rp2040", "raspberry pi")
+LIKELY_KEYWORDS = ("usb serial", "usb 串行", "cdc")
+
+_UNSET = object()
+
+
+def _error_text(error: Any) -> str:
+    if isinstance(error, BaseException):
+        text = str(error).strip()
+        return text or error.__class__.__name__
+    return str(error).strip() or "UNKNOWN_ERROR"
+
+
+def describe_serial_port(port_info: Any) -> Dict[str, Any]:
+    """Normalizes a pyserial `ListPortInfo` into a HUD-friendly dict."""
+    device = str(getattr(port_info, "device", "") or "")
+    description = str(getattr(port_info, "description", "") or "")
+    manufacturer = str(getattr(port_info, "manufacturer", "") or "")
+    hwid = str(getattr(port_info, "hwid", "") or "")
+    vid = getattr(port_info, "vid", None)
+    pid = getattr(port_info, "pid", None)
+
+    haystack = " ".join((description, manufacturer, hwid)).lower()
+    is_pico = vid == PICO_VID or any(keyword in haystack for keyword in PICO_KEYWORDS)
+    likely_pico = is_pico or any(keyword in haystack for keyword in LIKELY_KEYWORDS)
+
+    return {
+        "device": device,
+        "description": description,
+        "manufacturer": manufacturer,
+        "hwid": hwid,
+        "vid": "{:04X}".format(vid) if isinstance(vid, int) else None,
+        "pid": "{:04X}".format(pid) if isinstance(pid, int) else None,
+        "is_pico": is_pico,
+        "likely_pico": likely_pico,
+    }
+
+
+def discover_serial_ports() -> List[Dict[str, Any]]:
+    """Enumerates serial ports, sorted so Pico candidates come first."""
+    if list_ports is None:
+        return []
+    try:
+        entries = [describe_serial_port(info) for info in list_ports.comports()]
+    except Exception:
+        return []
+
+    entries.sort(key=lambda entry: (not entry["is_pico"], not entry["likely_pico"], entry["device"]))
+    return entries
+
+
 class WorkstationHub:
     """
     Central PC coordinator for YumeLab.
@@ -75,13 +154,19 @@ class WorkstationHub:
         poll_interval: float = 1.0,
         state_dir: Optional[Path] = None,
         sim_node: Optional[SimulatedPicoNode] = None,
+        auto_reconnect: bool = True,
+        allow_serial: bool = True,
     ):
         self.port = port
         self.simulate = simulate
         self.poll_interval = max(0.2, float(poll_interval))
         self.state_store = StateStore(state_dir=state_dir)
+        self._port_explicit = bool(port)
+        self._port_was_live = False
+        self.allow_serial = bool(allow_serial)
 
         self._io_lock = threading.RLock()
+        self._ports_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
 
@@ -90,59 +175,335 @@ class WorkstationHub:
         self._node_info: Optional[str] = None
         self.player: Optional[BuzzerPlayer] = None
 
-    def connect(self) -> Dict[str, Any]:
-        with self._io_lock:
-            if self.core is not None:
-                try:
-                    self.core.close()
-                except Exception:
-                    pass
-                self.core = None
+        # Hot-plug state
+        self.auto_reconnect = bool(auto_reconnect)
+        self._mode = "simulated" if simulate else "serial"
+        self._state = STATE_DISCONNECTED
+        self._want_connection = False
+        self._reconnect_attempts = 0
+        self._retry_delay = RECONNECT_BASE_DELAY
+        self._next_retry_at = 0.0
+        self._consecutive_failures = 0
 
-            if self.simulate or not self.port:
-                self.simulate = True
-                if self.sim_node is None:
-                    self.sim_node = SimulatedPicoNode()
-                transport = SimulatedTransport(self.sim_node)
-                self.core = YumeCore(transport=transport, timeout=2.0)
-                mode_name = "simulated"
-                port_label = "SIM-PICO-01"
+        # Interactive serial work (CLI commands, file transfers) suspends polling
+        self._interactive_lock = threading.Lock()
+        self._interactive_sessions = 0
+        self._interactive_until = 0.0
+
+        self._ports_cache: List[Dict[str, Any]] = []
+        self._ports_scanned_at = 0.0
+
+    # ------------------------------------------------------------------
+    # Serial port discovery
+    # ------------------------------------------------------------------
+
+    def list_ports(self, force: bool = False) -> List[Dict[str, Any]]:
+        """Returns available serial ports (cached for `PORT_SCAN_TTL` seconds)."""
+        if not force:
+            with self._ports_lock:
+                if (time.monotonic() - self._ports_scanned_at) < PORT_SCAN_TTL:
+                    return [dict(entry) for entry in self._ports_cache]
+
+        entries = discover_serial_ports()
+        with self._ports_lock:
+            self._ports_cache = entries
+            self._ports_scanned_at = time.monotonic()
+        return [dict(entry) for entry in entries]
+
+    def _autoselect_port(self, preferred: Optional[str] = None) -> Optional[str]:
+        """Picks the most plausible Pico port, preferring `preferred` if still present."""
+        ports = self.list_ports(force=True)
+        devices = [entry["device"] for entry in ports]
+
+        for candidate in (preferred, self.port):
+            if candidate and candidate in devices:
+                return candidate
+        for entry in ports:
+            if entry["is_pico"]:
+                return entry["device"]
+        for entry in ports:
+            if entry["likely_pico"]:
+                return entry["device"]
+        if len(ports) == 1:
+            return ports[0]["device"]
+        return None
+
+    # ------------------------------------------------------------------
+    # Connection lifecycle (hot-plug)
+    # ------------------------------------------------------------------
+
+    def _connection_payload(self, last_error: Any = _UNSET) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "connected": self._state == STATE_CONNECTED,
+            "state": self._state,
+            "mode": self._mode,
+            "port": self.port,
+            "node_info": self._node_info,
+            "auto_reconnect": self.auto_reconnect,
+            "allow_serial": self.allow_serial,
+            "reconnect_attempts": self._reconnect_attempts,
+            "next_retry_in": (
+                round(max(0.0, self._next_retry_at - time.monotonic()), 1)
+                if self._state == STATE_RECONNECTING
+                else 0.0
+            ),
+        }
+        if last_error is not _UNSET:
+            payload["last_error"] = last_error
+        return payload
+
+    def _close_core_locked(self) -> None:
+        """Stops the buzzer player and closes the active transport (idempotent)."""
+        player = self.player
+        self.player = None
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+        if self.core is not None:
+            try:
+                self.core.close()
+            except Exception:
+                pass
+            self.core = None
+
+    def _mark_offline_locked(self, error: Any, quiet: bool = False, reset_backoff: bool = True) -> None:
+        """Drops the node, keeps the last snapshot, and schedules a reconnect attempt."""
+        message = _error_text(error)
+        was_connected = self._state == STATE_CONNECTED
+
+        self._close_core_locked()
+        if self._want_connection and self.auto_reconnect and not self.simulate:
+            self._state = STATE_RECONNECTING
+        else:
+            self._state = STATE_DISCONNECTED
+
+        if reset_backoff:
+            self._retry_delay = RECONNECT_BASE_DELAY
+            self._next_retry_at = time.monotonic() + RECONNECT_BASE_DELAY
+
+        self.state_store.update_snapshot(connection=self._connection_payload(last_error=message))
+
+        if not quiet:
+            if was_connected:
+                self.state_store.record_event(
+                    source="hub",
+                    kind="error",
+                    message=f"节点连接中断（已保留最后快照，等待热插拔恢复）: {message}",
+                    detail={"port": self.port, "mode": self._mode},
+                )
             else:
-                self.core = YumeCore(port=self.port, timeout=2.0)
-                mode_name = "serial"
-                port_label = self.port
+                self.state_store.record_event(
+                    source="hub",
+                    kind="connection",
+                    message=f"连接节点失败: {message}",
+                    detail={"port": self.port, "mode": self._mode},
+                )
 
-            self._node_info = self.core.info()
-            if self.player is not None:
-                self.player.stop()
-            self.player = BuzzerPlayer(
-                core=self.core,
-                io_lock=self._io_lock,
-                sheets_dir=PC_DIR / "sheets",
-                on_state_change=self._on_player_state_change,
-                log_fn=lambda _msg: None,
-            )
-            self.state_store.update_snapshot(
-                connection={
-                    "connected": True,
-                    "mode": mode_name,
-                    "port": port_label,
-                    "node_info": self._node_info,
-                    "last_error": None,
-                },
-                player=self.player.status(),
-            )
+    def _create_core_locked(self) -> Tuple[YumeCore, str, str]:
+        """Builds a new transport/core pair and performs the INFO handshake."""
+        if self.simulate:
+            if self.sim_node is None:
+                self.sim_node = SimulatedPicoNode()
+            core = YumeCore(transport=SimulatedTransport(self.sim_node), timeout=2.0)
+            return core, core.info(), "SIM-PICO-01"
+
+        if not self.port:
+            raise ValueError("NO_PORT_AVAILABLE: 未检测到可用串口")
+
+        core = YumeCore(port=self.port, timeout=2.0)
+        try:
+            node_info = core.info()
+        except Exception:
+            try:
+                core.close()
+            except Exception:
+                pass
+            raise
+        return core, node_info, self.port
+
+    def _establish_locked(self, quiet: bool = False, reset_backoff_on_failure: bool = True) -> Dict[str, Any]:
+        """Connects the configured node and refreshes one telemetry snapshot."""
+        self._state = STATE_CONNECTING
+        self.state_store.update_snapshot(connection=self._connection_payload())
+        self._close_core_locked()
+
+        try:
+            core, node_info, label = self._create_core_locked()
+        except Exception as exc:
+            self._mark_offline_locked(exc, quiet=quiet, reset_backoff=reset_backoff_on_failure)
+            raise
+
+        self.core = core
+        self._node_info = node_info
+        self._state = STATE_CONNECTED
+        self._reconnect_attempts = 0
+        self._retry_delay = RECONNECT_BASE_DELAY
+        self._next_retry_at = 0.0
+        self._consecutive_failures = 0
+        if not self.simulate:
+            self._port_was_live = True
+        self.player = BuzzerPlayer(
+            core=self.core,
+            io_lock=self._io_lock,
+            sheets_dir=PC_DIR / "sheets",
+            on_state_change=self._on_player_state_change,
+            log_fn=lambda _msg: None,
+        )
+        self.state_store.update_snapshot(
+            connection=self._connection_payload(last_error=None),
+            player=self.player.status(),
+        )
+
+        try:
+            self._poll_once_unlocked()
+        except Exception as exc:
+            self._mark_offline_locked(exc, quiet=quiet, reset_backoff=reset_backoff_on_failure)
+            raise
+
+        if not quiet:
             self.state_store.record_event(
                 source="hub",
                 kind="connection",
-                message=f"已连接到节点 ({port_label})",
-                detail={"mode": mode_name, "info": self._node_info},
+                message=f"已连接到节点 ({label})",
+                detail={"mode": self._mode, "info": node_info},
             )
-            return self.poll_once()
+        return self.get_snapshot()
+
+    def connect(self, port: Optional[str] = None, simulate: Optional[bool] = None) -> Dict[str, Any]:
+        """
+        Connects (or reconnects) to a node without restarting the server.
+
+        - `simulate=True`: use the in-process simulated Pico.
+        - `simulate=False`: open a serial port (`port` or auto-detected).
+        - Already connected to the requested target: returns the snapshot as-is.
+        """
+        with self._io_lock:
+            target_sim = self.simulate if simulate is None else bool(simulate)
+
+            if not target_sim and not self.allow_serial:
+                raise ValueError("SIMULATE_ONLY: 启动参数已锁定纯仿真模式，无法连接真实串口")
+
+            if self.core is not None and self._state == STATE_CONNECTED:
+                same_mode = target_sim == self.simulate
+                same_port = target_sim or not port or port == self.port
+                if same_mode and same_port:
+                    return self.get_snapshot()
+
+            self.simulate = target_sim
+            self._want_connection = True
+
+            if target_sim:
+                self.port = None
+                self._port_explicit = False
+                self._mode = "simulated"
+            else:
+                self._mode = "serial"
+                if port:
+                    if port != self.port:
+                        # A newly pinned port must prove itself before we allow switching away
+                        self._port_was_live = False
+                    self.port = port
+                    self._port_explicit = True
+                elif not (self.port and self._port_explicit):
+                    # Auto-detected ports may be re-selected when the USB CDC re-enumerates
+                    self.port = self._autoselect_port(preferred=self.port)
+
+                if not self.port:
+                    exc = ValueError(
+                        "NO_PORT_AVAILABLE: 未检测到可用串口，请插入 Pico 或手动指定端口"
+                    )
+                    self._mark_offline_locked(exc)
+                    raise exc
+
+            return self._establish_locked()
+
+    def disconnect(self, reason: Optional[str] = None) -> Dict[str, Any]:
+        """Manually drops the node. The last snapshot is kept for the HUD."""
+        with self._io_lock:
+            self._want_connection = False
+            self._close_core_locked()
+            self._state = STATE_DISCONNECTED
+            self._reconnect_attempts = 0
+            self._retry_delay = RECONNECT_BASE_DELAY
+            self._next_retry_at = 0.0
+            self._consecutive_failures = 0
+            self.state_store.update_snapshot(connection=self._connection_payload(last_error=None))
+            self.state_store.record_event(
+                source="hub",
+                kind="connection",
+                message=reason or "已手动断开节点连接",
+                detail={"port": self.port, "mode": self._mode},
+            )
+            return self.get_snapshot()
+
+    def set_auto_reconnect(self, enabled: bool) -> Dict[str, Any]:
+        """Toggles background reconnection after a node disconnects."""
+        with self._io_lock:
+            self.auto_reconnect = bool(enabled)
+            if self.core is None and self._want_connection and self.auto_reconnect and not self.simulate:
+                self._state = STATE_RECONNECTING
+                self._next_retry_at = time.monotonic()
+            elif self.core is None and not self.auto_reconnect:
+                self._state = STATE_DISCONNECTED
+            self.state_store.update_snapshot(connection=self._connection_payload())
+            self.state_store.record_event(
+                source="hub",
+                kind="connection",
+                message="节点自动重连已开启" if self.auto_reconnect else "节点自动重连已关闭",
+            )
+            return self.get_snapshot()
+
+    def get_connection_info(self) -> Dict[str, Any]:
+        """Snapshot + serial port list, used by the HUD node-link panel."""
+        return {
+            "connection": self.get_snapshot().get("connection", {}),
+            "ports": self.list_ports(),
+        }
+
+    # ------------------------------------------------------------------
+    # Interactive serial access (polling suspension)
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def interactive_session(self, grace: Optional[float] = None):
+        """
+        Marks the serial link as busy for an interactive operation (CLI command,
+        file transfer, ...). Background polling is suspended for the duration
+        plus a short grace period, so the operation gets the full link bandwidth
+        instead of competing with a full telemetry poll every second.
+        """
+        with self._interactive_lock:
+            self._interactive_sessions += 1
+        try:
+            yield
+        finally:
+            with self._interactive_lock:
+                self._interactive_sessions -= 1
+                self._interactive_until = time.monotonic() + (
+                    INTERACTIVE_GRACE if grace is None else max(0.0, float(grace))
+                )
+
+    def _polling_paused(self) -> bool:
+        return self._interactive_sessions > 0 or time.monotonic() < self._interactive_until
+
+    def is_polling_paused(self) -> bool:
+        """True while interactive serial work keeps background polling suspended."""
+        return self._polling_paused()
+
+    # ------------------------------------------------------------------
+    # Runtime
+    # ------------------------------------------------------------------
 
     def start(self) -> None:
+        """Starts background polling; a missing node is not fatal (hot-plug wait)."""
         if self.core is None:
-            self.connect()
+            try:
+                self.connect()
+            except Exception as exc:
+                print(f"[YumeLab] 节点暂未连接: {exc} (已进入热插拔等待状态)")
+
         if self._poll_thread is not None and self._poll_thread.is_alive():
             return
         self._stop_event.clear()
@@ -154,24 +515,15 @@ class WorkstationHub:
         self._poll_thread.start()
 
     def stop(self) -> None:
+        self._want_connection = False
         self._stop_event.set()
         if self._poll_thread is not None:
             self._poll_thread.join(timeout=2.5)
             self._poll_thread = None
-        if self.player is not None:
-            try:
-                self.player.stop()
-            except Exception:
-                pass
-            self.player = None
         with self._io_lock:
-            if self.core is not None:
-                try:
-                    self.core.close()
-                except Exception:
-                    pass
-                self.core = None
-            self.state_store.update_snapshot(connection={"connected": False})
+            self._close_core_locked()
+            self._state = STATE_DISCONNECTED
+            self.state_store.update_snapshot(connection=self._connection_payload())
 
     def _poll_loop(self) -> None:
         while not self._stop_event.wait(self.poll_interval):
@@ -180,58 +532,151 @@ class WorkstationHub:
                     # Avoid stalling serial I/O and drifting note BPM during active buzzer playback
                     self.state_store.update_snapshot(player=self.player.status())
                     continue
-                self.poll_once()
+                if self._polling_paused():
+                    # A CLI command / file transfer owns the link right now
+                    continue
+                if self.core is None:
+                    self._maybe_reconnect()
+                    continue
+                with self._io_lock:
+                    # Re-check after waiting: an interactive command may have started meanwhile
+                    if self._polling_paused():
+                        continue
+                    try:
+                        self.poll_once()
+                    except Exception:
+                        # `poll_once` already escalated this I/O failure into the hub state;
+                        # handling it again would double-count and drop the link too eagerly.
+                        pass
             except Exception as exc:
-                self.state_store.update_snapshot(
-                    connection={"connected": False, "last_error": str(exc)}
-                )
-                self.state_store.record_event("hub", "error", f"轮询异常: {exc}")
+                self._handle_io_failure(exc)
+
+    def _maybe_reconnect(self) -> None:
+        """Background hot-plug probe: reconnects as soon as the node reappears."""
+        if self.simulate or not (self._want_connection and self.auto_reconnect):
+            return
+        if time.monotonic() < self._next_retry_at:
+            return
+
+        with self._io_lock:
+            if self.core is not None or not self._want_connection:
+                return
+
+            # USB CDC may re-enumerate on a different port after a re-flash.
+            # Only follow it when the port was auto-detected or had already worked,
+            # otherwise an explicitly configured (typo / wrong) port is never hijacked.
+            devices = [entry["device"] for entry in self.list_ports(force=True)]
+            may_switch = (not self._port_explicit) or self._port_was_live
+            if may_switch and self.port not in devices:
+                selected = self._autoselect_port()
+                if selected:
+                    self.port = selected
+
+            self._reconnect_attempts += 1
+            attempts = self._reconnect_attempts
+            self._state = STATE_RECONNECTING
+            self.state_store.update_snapshot(connection=self._connection_payload())
+
+            try:
+                self._establish_locked(quiet=True, reset_backoff_on_failure=False)
+            except Exception:
+                self._retry_delay = min(RECONNECT_MAX_DELAY, max(RECONNECT_BASE_DELAY, self._retry_delay * 2))
+                self._next_retry_at = time.monotonic() + self._retry_delay
+                self.state_store.update_snapshot(connection=self._connection_payload())
+                return
+
+            self.state_store.record_event(
+                source="hub",
+                kind="connection",
+                message=f"节点已热插拔恢复（第 {attempts} 次重连成功，端口 {self.port or 'SIM'}）",
+                detail={"port": self.port, "mode": self._mode},
+            )
+
+    def _io_failure_locked(self, error: Any) -> None:
+        """Escalates repeated I/O failures into a full disconnect + reconnect cycle."""
+        message = _error_text(error)
+
+        if self.core is None and self._state != STATE_CONNECTED:
+            self.state_store.update_snapshot(connection={"last_error": message})
+            return
+
+        self._consecutive_failures += 1
+        if self._consecutive_failures < POLL_FAILURE_THRESHOLD and self.core is not None:
+            # Tolerate a single hiccup (e.g. a busy node) before dropping the link.
+            self.state_store.update_snapshot(connection={"last_error": message})
+            return
+
+        self._mark_offline_locked(message, quiet=False)
+
+    def _handle_io_failure(self, error: Any) -> None:
+        with self._io_lock:
+            self._io_failure_locked(error)
+
+    # ------------------------------------------------------------------
+    # Telemetry
+    # ------------------------------------------------------------------
 
     def poll_once(self) -> Dict[str, Any]:
         with self._io_lock:
             if self.core is None:
                 raise RuntimeError("Hub is not connected")
+            try:
+                snapshot = self._poll_once_unlocked()
+            except Exception as exc:
+                self._io_failure_locked(exc)
+                raise
+            self._consecutive_failures = 0
+            return snapshot
 
-            raw_devices = self.core.devices.list()
-            devices_map: Dict[str, Any] = {}
-            for dev in raw_devices:
-                dev_id = dev["id"]
-                values: Dict[str, Any] = {}
-                for prop_name, prop_meta in dev.get("properties", {}).items():
-                    if prop_meta.get("readable", False):
-                        values[prop_name] = self.core.devices.read(dev_id, prop_name)
-                devices_map[dev_id] = {
-                    **dev,
-                    "values": values,
-                }
+    def _poll_once_unlocked(self) -> Dict[str, Any]:
+        if self.core is None:
+            raise RuntimeError("Hub is not connected")
 
-            raw_apps = self.core.apps.list()
-            apps_map: Dict[str, Any] = {}
-            for app in raw_apps:
-                app_name = app["name"]
-                values = {}
-                for prop_name, prop_meta in app.get("properties", {}).items():
-                    if prop_meta.get("readable", False):
-                        values[prop_name] = self.core.apps.read(app_name, prop_name)
-                apps_map[app_name] = {
-                    **app,
-                    "values": values,
-                }
-
-            telemetry = {
-                "temperature_c": devices_map.get("sensor.temperature", {}).get("values", {}).get("value"),
-                "brightness_pct": devices_map.get("sensor.light", {}).get("values", {}).get("brightness"),
-                "led_state": devices_map.get("led", {}).get("values", {}).get("state"),
-                "desk_lamp_duty": devices_map.get("actuator.desk_lamp", {}).get("values", {}).get("duty"),
+        raw_devices = self.core.devices.list()
+        devices_map: Dict[str, Any] = {}
+        for dev in raw_devices:
+            dev_id = dev["id"]
+            values: Dict[str, Any] = {}
+            for prop_name, prop_meta in dev.get("properties", {}).items():
+                if prop_meta.get("readable", False):
+                    values[prop_name] = self.core.devices.read(dev_id, prop_name)
+            devices_map[dev_id] = {
+                **dev,
+                "values": values,
             }
 
-            return self.state_store.update_snapshot(
-                connection={"connected": True, "last_error": None},
-                devices=devices_map,
-                apps=apps_map,
-                telemetry=telemetry,
-                player=self.player.status() if self.player is not None else None,
-            )
+        raw_apps = self.core.apps.list()
+        apps_map: Dict[str, Any] = {}
+        for app in raw_apps:
+            app_name = app["name"]
+            values = {}
+            for prop_name, prop_meta in app.get("properties", {}).items():
+                if prop_meta.get("readable", False):
+                    values[prop_name] = self.core.apps.read(app_name, prop_name)
+            apps_map[app_name] = {
+                **app,
+                "values": values,
+            }
+
+        telemetry = {
+            "temperature_c": devices_map.get("sensor.temperature", {}).get("values", {}).get("value"),
+            "brightness_pct": devices_map.get("sensor.light", {}).get("values", {}).get("brightness"),
+            "led_state": devices_map.get("led", {}).get("values", {}).get("state"),
+            "desk_lamp_duty": devices_map.get("actuator.desk_lamp", {}).get("values", {}).get("duty"),
+        }
+
+        self._consecutive_failures = 0
+        return self.state_store.update_snapshot(
+            connection=self._connection_payload(last_error=None),
+            devices=devices_map,
+            apps=apps_map,
+            telemetry=telemetry,
+            player=self.player.status() if self.player is not None else None,
+        )
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
 
     def write_device(self, device_id: str, property_name: str, value: Any, sync_poll: bool = True) -> Dict[str, Any]:
         if device_id == "actuator.buzzer.passive" and property_name == "sfx" and self.player is not None:
@@ -253,7 +698,11 @@ class WorkstationHub:
         with self._io_lock:
             if self.core is None:
                 raise RuntimeError("Hub is not connected")
-            new_val = self.core.devices.write(device_id, property_name, value)
+            try:
+                new_val = self.core.devices.write(device_id, property_name, value)
+            except OSError as exc:
+                self._io_failure_locked(exc)
+                raise
             self.state_store.record_event(
                 source="device",
                 kind="write",
@@ -272,7 +721,7 @@ class WorkstationHub:
                 telem["desk_lamp_duty"] = new_val
 
             snapshot = self.state_store.update_snapshot(devices=devs, telemetry=telem if telem else None)
-            if sync_poll:
+            if sync_poll and not self._polling_paused():
                 snapshot = self.poll_once()
             return {"device": device_id, "property": property_name, "value": new_val, "snapshot": snapshot}
 
@@ -280,7 +729,11 @@ class WorkstationHub:
         with self._io_lock:
             if self.core is None:
                 raise RuntimeError("Hub is not connected")
-            new_val = self.core.apps.write(app_name, property_name, value)
+            try:
+                new_val = self.core.apps.write(app_name, property_name, value)
+            except OSError as exc:
+                self._io_failure_locked(exc)
+                raise
             self.state_store.record_event(
                 source="app",
                 kind="write",
@@ -324,6 +777,9 @@ class WorkstationHub:
                 message=f"切换工作模式至「{preset['label']}」({mode_name})",
                 detail={"mode": mode_name},
             )
+            if self._polling_paused():
+                # An interactive transfer owns the link; skip the extra full poll
+                return self.get_snapshot()
             return self.poll_once()
 
     def set_simulation_env(
@@ -344,8 +800,26 @@ class WorkstationHub:
             )
             return self.poll_once()
 
+    # ------------------------------------------------------------------
+    # Read-only accessors
+    # ------------------------------------------------------------------
+
     def get_snapshot(self) -> Dict[str, Any]:
-        return self.state_store.get_snapshot()
+        snapshot = self.state_store.get_snapshot()
+        connection = snapshot.get("connection")
+        if isinstance(connection, dict):
+            # Live hot-plug fields, so the HUD never shows a stale link state
+            connection["state"] = self._state
+            connection["connected"] = self._state == STATE_CONNECTED
+            connection["auto_reconnect"] = self.auto_reconnect
+            connection["allow_serial"] = self.allow_serial
+            connection["reconnect_attempts"] = self._reconnect_attempts
+            connection["next_retry_in"] = (
+                round(max(0.0, self._next_retry_at - time.monotonic()), 1)
+                if self._state == STATE_RECONNECTING
+                else 0.0
+            )
+        return snapshot
 
     def get_history(self, limit: int = 60) -> List[Dict[str, Any]]:
         return self.state_store.get_history(limit=limit)

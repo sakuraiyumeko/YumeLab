@@ -849,3 +849,133 @@ input[type="range"]::-webkit-slider-thumb:hover {
   font-family: inherit;
   font-size: 0.84rem;
 }
+
+/* ------------------------------------------------------------------
+   Node Link Panel (hot-plug / serial port management)
+   ------------------------------------------------------------------ */
+.chip-status.warn .dot {
+  background: var(--accent-amber);
+  box-shadow: 0 0 8px var(--accent-amber);
+}
+
+.node-link-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.node-state-block {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node-state-pill {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: var(--text-sub);
+}
+.node-state-pill.online {
+  background: #dcfce7;
+  color: var(--accent-emerald);
+}
+.node-state-pill.pending {
+  background: #fef3c7;
+  color: var(--accent-amber);
+}
+.node-state-pill.offline {
+  background: #ffe4e6;
+  color: var(--accent-rose);
+}
+.node-state-desc {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.node-link-meta {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  text-align: right;
+  word-break: break-all;
+}
+.node-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.node-port-select {
+  width: 100%;
+}
+.node-btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.node-btn-row .chip-btn {
+  padding: 6px 12px;
+}
+.node-btn-row .chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.node-auto-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 12px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.switch-pill.switch-sm {
+  width: 42px;
+  height: 24px;
+  flex: none;
+}
+.switch-pill.switch-sm::before {
+  width: 18px;
+  height: 18px;
+}
+.switch-pill.switch-sm.checked::before {
+  transform: translateX(18px);
+}
+.node-hint {
+  margin-top: 10px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--primary);
+}
+.node-hint:empty {
+  display: none;
+}
+.node-error {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: #fff1f2;
+  border: 1px solid #fecdd3;
+  color: #be123c;
+  font-size: 0.71rem;
+  line-height: 1.4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  word-break: break-all;
+}
+
+/* Offline degradation: keep the last snapshot visible but inert */
+body.node-offline .node-gated {
+  opacity: 0.55;
+  filter: grayscale(0.2);
+  transition: opacity 0.2s ease;
+}
+body.node-offline .node-gated button,
+body.node-offline .node-gated input,
+body.node-offline .node-gated select {
+  pointer-events: none;
+}

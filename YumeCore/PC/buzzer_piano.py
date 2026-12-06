@@ -62,7 +62,6 @@ class BuzzerPlayer:
         self.current_bpm = 120
         self.current_index = 0
         self.total_notes = 0
-        self._sfx_seq = 0
 
     def _emit_log(self, msg: str):
         if self.log_fn:

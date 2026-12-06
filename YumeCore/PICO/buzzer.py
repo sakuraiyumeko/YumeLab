@@ -16,14 +16,6 @@ except (ImportError, AttributeError):
 
 from actuators import PWMOutput, DigitalOutput
 
-# Standard Note Frequencies (Hz)
-NOTES = {
-    "REST": 0,
-    "C4": 262, "D4": 294, "E4": 330, "F4": 349, "G4": 392, "A4": 440, "B4": 494,
-    "C5": 523, "D5": 587, "E5": 659, "F5": 698, "G5": 784, "A5": 880, "B5": 988,
-    "C6": 1047, "D6": 1175, "E6": 1319, "F6": 1397, "G6": 1568, "A6": 1760, "B6": 1976,
-}
-
 SFX_PRESETS = {
     "click": [(1800, 15)],
     "beep": [(2400, 60)],

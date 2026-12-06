@@ -2,12 +2,17 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
+from workstation.cli_bridge import WebCLIBridge
 from workstation.commander import WorkstationCommander
 from workstation.hub import WorkstationHub
 from workstation.server import create_app
+from workstation.sim_pico import SimulatedPicoNode, SimulatedTransport
+
+from host import YumeCore
 
 
 class TestWorkstationEndToEnd(unittest.TestCase):
@@ -225,6 +230,336 @@ class TestWorkstationEndToEnd(unittest.TestCase):
             player.thread.join(timeout=3.0)
         elapsed = time.monotonic() - t0
         self.assertAlmostEqual(elapsed, 1.0, delta=0.12)
+
+    def test_serial_port_discovery_prefers_pico(self):
+        class FakePort:
+            def __init__(self, device, description, hwid="", vid=None, pid=None, manufacturer=""):
+                self.device = device
+                self.description = description
+                self.hwid = hwid
+                self.vid = vid
+                self.pid = pid
+                self.manufacturer = manufacturer
+
+        pico = FakePort(
+            "COM9",
+            "USB Serial Device (COM9)",
+            "USB VID:PID=2E8A:0005",
+            0x2E8A,
+            0x0005,
+            "Raspberry Pi",
+        )
+        bluetooth = FakePort("COM3", "Bluetooth Link", "BTHENUM\\{0000}")
+
+        with mock.patch("workstation.hub.list_ports") as patched:
+            patched.comports.return_value = [bluetooth, pico]
+            ports = self.hub.list_ports(force=True)
+
+        self.assertEqual(ports[0]["device"], "COM9")
+        self.assertTrue(ports[0]["is_pico"])
+        self.assertEqual(ports[0]["vid"], "2E8A")
+        self.assertFalse(ports[1]["is_pico"])
+
+    def test_disconnect_keeps_last_snapshot_and_reconnect(self):
+        before = self.hub.get_snapshot()
+        self.assertIn("sensor.temperature", before["devices"])
+
+        snap = self.hub.disconnect()
+        self.assertFalse(snap["connection"]["connected"])
+        self.assertEqual(snap["connection"]["state"], "disconnected")
+        # Hot-plug off: the HUD must keep the last devices/apps for display
+        self.assertIn("sensor.temperature", snap["devices"])
+        self.assertEqual(snap["apps"]["thermal"]["values"]["threshold"], 45.0)
+
+        snap = self.hub.connect(simulate=True)
+        self.assertTrue(snap["connection"]["connected"])
+        self.assertEqual(snap["connection"]["mode"], "simulated")
+        self.assertEqual(snap["connection"]["state"], "connected")
+
+    def test_auto_reconnect_after_unplug(self):
+        hub = WorkstationHub(
+            port="COM_TEST",
+            simulate=False,
+            poll_interval=10.0,
+            state_dir=self.state_dir,
+        )
+        attempts = {"count": 0}
+
+        def fake_create_core():
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ConnectionError("device unplugged")
+            node = SimulatedPicoNode()
+            core = YumeCore(transport=SimulatedTransport(node), timeout=2.0)
+            return core, core.info(), "COM_TEST"
+
+        hub._create_core_locked = fake_create_core
+
+        try:
+            with mock.patch("workstation.hub.list_ports") as patched:
+                patched.comports.return_value = []
+
+                with self.assertRaises(ConnectionError):
+                    hub.connect(simulate=False, port="COM_TEST")
+
+                snap = hub.get_snapshot()
+                self.assertFalse(snap["connection"]["connected"])
+                self.assertEqual(snap["connection"]["state"], "reconnecting")
+                self.assertTrue(snap["connection"]["auto_reconnect"])
+                self.assertIn("device unplugged", snap["connection"]["last_error"])
+
+                hub._next_retry_at = 0.0
+                hub._maybe_reconnect()
+
+            snap = hub.get_snapshot()
+            self.assertTrue(snap["connection"]["connected"])
+            self.assertEqual(snap["connection"]["mode"], "serial")
+            self.assertEqual(snap["connection"]["port"], "COM_TEST")
+            self.assertEqual(snap["connection"]["reconnect_attempts"], 0)
+            self.assertIn("sensor.temperature", snap["devices"])
+            self.assertEqual(attempts["count"], 2)
+        finally:
+            hub.stop()
+
+    def test_poll_failure_escalates_to_reconnecting(self):
+        hub = WorkstationHub(
+            port="COM_TEST",
+            simulate=False,
+            poll_interval=10.0,
+            state_dir=self.state_dir,
+        )
+        node = SimulatedPicoNode()
+        core = YumeCore(transport=SimulatedTransport(node), timeout=2.0)
+        hub._create_core_locked = lambda: (core, core.info(), "COM_TEST")
+
+        try:
+            with mock.patch("workstation.hub.list_ports") as patched:
+                patched.comports.return_value = []
+
+                snap = hub.connect(simulate=False, port="COM_TEST")
+                self.assertTrue(snap["connection"]["connected"])
+                self.assertIn("sensor.temperature", snap["devices"])
+
+                # Simulate the cable being pulled: every further request fails
+                hub.core.transport.close()
+
+                with self.assertRaises(Exception):
+                    hub.poll_once()
+                snap = hub.get_snapshot()
+                self.assertTrue(snap["connection"]["connected"])  # a single hiccup is tolerated
+                self.assertTrue(snap["connection"]["last_error"])
+
+                with self.assertRaises(Exception):
+                    hub.poll_once()
+                snap = hub.get_snapshot()
+                self.assertFalse(snap["connection"]["connected"])
+                self.assertEqual(snap["connection"]["state"], "reconnecting")
+                self.assertIn("sensor.temperature", snap["devices"])  # last snapshot kept
+                self.assertTrue(snap["connection"]["auto_reconnect"])
+        finally:
+            hub.stop()
+
+    def test_connection_rest_api(self):
+        app = create_app(hub=self.hub)
+        with TestClient(app) as client:
+            r = client.get("/api/connection")
+            self.assertEqual(r.status_code, 200)
+            payload = r.json()
+            self.assertIn("connection", payload)
+            self.assertIsInstance(payload["ports"], list)
+
+            r = client.get("/api/state")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("ports", r.json())
+
+            r = client.get("/api/ports")
+            self.assertEqual(r.status_code, 200)
+            self.assertIsInstance(r.json()["ports"], list)
+
+            r = client.post("/api/connection/disconnect")
+            self.assertEqual(r.status_code, 200)
+            snap = r.json()["snapshot"]
+            self.assertFalse(snap["connection"]["connected"])
+            self.assertIn("sensor.temperature", snap["devices"])
+
+            r = client.post("/api/connection/connect", json={"simulate": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.json()["snapshot"]["connection"]["connected"])
+
+            r = client.post("/api/connection/auto", json={"enabled": False})
+            self.assertEqual(r.status_code, 200)
+            self.assertFalse(r.json()["snapshot"]["connection"]["auto_reconnect"])
+
+            r = client.post("/api/connection/auto", json={"enabled": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.json()["snapshot"]["connection"]["auto_reconnect"])
+
+    def test_start_survives_missing_hardware(self):
+        hub = WorkstationHub(
+            port="COM_DOES_NOT_EXIST",
+            simulate=False,
+            poll_interval=0.2,
+            state_dir=self.state_dir,
+        )
+        try:
+            # Keep the port scan empty so the background probe can never fall back
+            # to a real Pico that happens to be plugged into this machine.
+            with mock.patch("workstation.hub.list_ports") as patched:
+                patched.comports.return_value = []
+
+                # must not raise: the server has to boot before the Pico is plugged
+                hub.start()
+                snap = hub.get_snapshot()
+                self.assertFalse(snap["connection"]["connected"])
+                self.assertIn(snap["connection"]["state"], ("disconnected", "reconnecting"))
+                self.assertTrue(snap["connection"]["auto_reconnect"])
+        finally:
+            hub.stop()
+
+    def test_cli_put_get_fixed_dirs_without_commander(self):
+        import base64 as b64
+        import threading
+        from contextlib import contextmanager
+
+        class FakeCore:
+            """Minimal FS protocol stub so the test never touches the host filesystem."""
+
+            def __init__(self):
+                self.files = {}
+                self.calls = []
+
+            def send_request(self, command, *args):
+                self.calls.append((command, args))
+                if command == "FS_WRITE_BEGIN":
+                    path = b64.b64decode(args[0]).decode()
+                    self.files[path] = {"data": bytearray(), "size": int(args[1])}
+                    return "READY"
+                if command == "FS_WRITE_CHUNK":
+                    path = b64.b64decode(args[0]).decode()
+                    self.files[path]["data"].extend(b64.b64decode(args[2]))
+                    return str(len(self.files[path]["data"]))
+                if command == "FS_WRITE_END":
+                    path = b64.b64decode(args[0]).decode()
+                    assert len(self.files[path]["data"]) == self.files[path]["size"]
+                    return "WRITTEN"
+                if command == "FS_WRITE_ABORT":
+                    return "ABORTED"
+                if command == "FS_STAT":
+                    path = b64.b64decode(args[0]).decode()
+                    data = self.files[path]["data"]
+                    return json.dumps({
+                        "name": path.rsplit("/", 1)[-1],
+                        "type": "file",
+                        "size": len(data),
+                    })
+                if command == "FS_READ":
+                    path = b64.b64decode(args[0]).decode()
+                    offset = int(args[1])
+                    size = int(args[2])
+                    return b64.b64encode(bytes(self.files[path]["data"][offset:offset + size])).decode()
+                raise AssertionError(f"unexpected command: {command}")
+
+        class FakeHub:
+            def __init__(self):
+                self.core = FakeCore()
+                self._io_lock = threading.RLock()
+                self.session_count = 0
+
+            @contextmanager
+            def interactive_session(self, grace=None):
+                self.session_count += 1
+                yield
+
+        hub = FakeHub()
+        bridge = WebCLIBridge(hub)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bridge.put_dir = tmp_path / "pico"
+            bridge.get_dir = tmp_path / "downloads"
+            bridge.put_dir.mkdir()
+
+            payload = "hello yumelab\n" * 20  # larger than one read chunk to exercise chunking
+            (bridge.put_dir / "hello.txt").write_bytes(payload.encode("utf-8"))
+
+            res = bridge.execute_line("put hello.txt")
+            self.assertTrue(res["ok"], res["output"])
+            self.assertIn("Uploaded: /hello.txt", res["output"])
+            self.assertEqual(bytes(hub.core.files["/hello.txt"]["data"]).decode(), payload)
+
+            write_sizes = [
+                len(b64.b64decode(args[2])) for name, args in hub.core.calls if name == "FS_WRITE_CHUNK"
+            ]
+            self.assertIn(156, write_sizes)
+
+            # Long remote paths shrink the write chunk so the frame still fits 256 bytes
+            long_encoded = bridge.encode("/" + "a" * 60)
+            size = bridge._write_chunk_size(long_encoded, 0)
+            self.assertLess(size, 156)
+            worst_line = "0000 FS_WRITE_CHUNK {} 0 {}".format(
+                long_encoded, "A" * (((size + 2) // 3) * 4)
+            )
+            self.assertLessEqual(len(worst_line), 256)
+
+            res = bridge.execute_line("get /hello.txt")
+            self.assertTrue(res["ok"], res["output"])
+            self.assertEqual((bridge.get_dir / "hello.txt").read_bytes().decode("utf-8"), payload)
+
+            # Reads use the full 256-byte firmware chunk instead of 96
+            read_sizes = [int(args[2]) for name, args in hub.core.calls if name == "FS_READ"]
+            self.assertIn(256, read_sizes)
+            # Every CLI line runs as an interactive session (polling suspended)
+            self.assertGreaterEqual(hub.session_count, 1)
+
+            # Path confinement: neither direction may escape its fixed folder
+            (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+            res = bridge.execute_line("put ../secret.txt")
+            self.assertFalse(res["ok"])
+            self.assertIn("路径必须位于", res["output"])
+
+            res = bridge.execute_line("get /hello.txt ../escape.txt")
+            self.assertFalse(res["ok"])
+            self.assertIn("路径必须位于", res["output"])
+            self.assertFalse((tmp_path / "escape.txt").exists())
+
+            res = bridge.execute_line("put nope.txt")
+            self.assertFalse(res["ok"])
+            self.assertIn("本地文件不存在", res["output"])
+
+        # Natural language must no longer be dispatched from the terminal
+        res = bridge.execute_line("把台灯调到 80%")
+        self.assertFalse(res["ok"])
+        self.assertIn("Unknown command", res["output"])
+
+    def test_interactive_session_pauses_polling(self):
+        import time
+
+        hub = WorkstationHub(simulate=True, poll_interval=0.2, state_dir=self.state_dir)
+        hub.connect()
+
+        calls = []
+
+        def counting_poll():
+            # Fast stand-in so the test measures scheduling, not simulated serial latency
+            calls.append(time.monotonic())
+            return hub.get_snapshot()
+
+        hub.poll_once = counting_poll
+        hub.start()
+        try:
+            time.sleep(1.0)
+            self.assertGreaterEqual(len(calls), 3)
+
+            with hub.interactive_session(grace=0.0):
+                time.sleep(0.25)  # allow an already in-flight poll to finish
+                before = len(calls)
+                time.sleep(0.6)
+                self.assertEqual(len(calls), before)
+
+            time.sleep(0.5)
+            self.assertGreater(len(calls), before)
+        finally:
+            hub.stop()
 
     def test_active_buzzer_morse_and_commander(self):
         cmd = WorkstationCommander(self.hub)

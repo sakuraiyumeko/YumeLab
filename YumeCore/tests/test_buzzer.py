@@ -32,7 +32,7 @@ class TestBuzzers(unittest.TestCase):
 
         with patch.object(hardware, "Pin", return_value=MagicMock()), \
              patch.object(hardware, "PWM", return_value=mock_pwm):
-            buzzer = PassiveBuzzer(self.hw, pin=16)
+            buzzer = PassiveBuzzer(self.hw, pin=2)
             self.assertEqual(buzzer.device_id, "actuator.buzzer.passive")
 
             # Test play tone

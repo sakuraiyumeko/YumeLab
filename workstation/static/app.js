@@ -36,6 +36,10 @@ const state = {
   isRefreshing: false,
   modesCacheKey: "",
   sheetsCacheKey: "",
+  portsCacheKey: "",
+  lastConn: null,
+  lastPorts: [],
+  connectionBusy: false,
   authoritative: new Map(),
   queues: new Map(),
   globalSeq: 0,
@@ -598,18 +602,257 @@ function renderEvents(events) {
   });
 }
 
+/* ------------------------------------------------------------------
+   Node Link Panel (hot-plug connection management)
+   ------------------------------------------------------------------ */
+function renderPortOptions(ports, conn) {
+  const select = document.getElementById("portSelect");
+  if (!select || !ports) return;
+
+  const key = ports.map((p) => `${p.device}:${p.is_pico ? 1 : 0}`).join("|") + `|${conn && conn.port ? conn.port : ""}`;
+  if (state.portsCacheKey !== key) {
+    const previous = select.value;
+    select.innerHTML = "";
+
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "自动检测可用端口";
+    select.appendChild(autoOpt);
+
+    ports.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.device;
+      opt.textContent = `${p.is_pico ? "★" : "·"} ${p.device} — ${p.description || "串行设备"}`;
+      select.appendChild(opt);
+    });
+
+    // Keep the configured port selectable even when the board is currently unplugged
+    const configured = conn && conn.port;
+    if (configured && !ports.some((p) => p.device === configured)) {
+      const opt = document.createElement("option");
+      opt.value = configured;
+      opt.textContent = `⚠ ${configured} — 上次使用（当前未检测到）`;
+      select.appendChild(opt);
+    }
+
+    state.portsCacheKey = key;
+    const preferred = (conn && conn.port) || previous;
+    if (preferred && ports.some((p) => p.device === preferred)) {
+      select.value = preferred;
+    } else {
+      const candidate = ports.find((p) => p.is_pico) || ports.find((p) => p.likely_pico);
+      select.value = candidate ? candidate.device : "";
+    }
+  }
+}
+
+function renderNodeLink(conn, ports) {
+  conn = conn || {};
+  state.lastConn = conn;
+  if (ports) {
+    state.lastPorts = ports;
+    renderPortOptions(ports, conn);
+  }
+
+  const pill = document.getElementById("nodeStatePill");
+  const desc = document.getElementById("nodeStateText");
+  const meta = document.getElementById("nodeMeta");
+  const hint = document.getElementById("nodeHint");
+  const errEl = document.getElementById("nodeError");
+  const connectBtn = document.getElementById("nodeConnectBtn");
+  const disconnectBtn = document.getElementById("nodeDisconnectBtn");
+  const simBtn = document.getElementById("nodeSimBtn");
+  const autoSwitch = document.getElementById("autoReconnectSwitch");
+  const badge = document.getElementById("nodeBadgeDot");
+  if (!pill || !desc || !meta) return;
+
+  const linkState = conn.state || (conn.connected ? "connected" : "disconnected");
+  const isSim = conn.mode === "simulated";
+  const attempts = Number(conn.reconnect_attempts || 0);
+  const retryIn = Number(conn.next_retry_in || 0);
+
+  let pillText = "OFFLINE";
+  let pillClass = "offline";
+  let descText = "等待节点接入…";
+  let metaText = conn.node_info || "未连接";
+
+  if (linkState === "connected") {
+    pillText = isSim ? "SIM ONLINE" : "ONLINE";
+    pillClass = "online";
+    descText = isSim ? "仿真节点运行中" : `串口节点在线 · ${conn.port || "--"}`;
+    metaText = conn.node_info || "已连接";
+  } else if (linkState === "connecting") {
+    pillText = "CONNECTING";
+    pillClass = "pending";
+    descText = "正在建立节点链路…";
+  } else if (linkState === "reconnecting") {
+    pillText = "RECONNECTING";
+    pillClass = "pending";
+    descText = `节点掉线，自动重连中（第 ${attempts} 次）`;
+    metaText = retryIn > 0
+      ? `约 ${retryIn.toFixed(1)}s 后重试 · ${conn.port || "--"}`
+      : `准备重试 · ${conn.port || "--"}`;
+  } else {
+    pillText = "OFFLINE";
+    pillClass = "offline";
+    descText = isSim ? "仿真节点已断开" : "节点离线（保留最后快照）";
+    metaText = conn.port ? `上次端口 ${conn.port}` : (conn.node_info || "未连接");
+  }
+
+  pill.textContent = pillText;
+  pill.className = `node-state-pill ${pillClass}`;
+  desc.textContent = descText;
+  meta.textContent = metaText;
+  if (badge) {
+    badge.style.background = linkState === "connected"
+      ? "var(--accent-emerald)"
+      : (linkState === "reconnecting" || linkState === "connecting")
+        ? "var(--accent-amber)"
+        : "var(--accent-rose)";
+  }
+
+  if (autoSwitch) {
+    const on = conn.auto_reconnect !== false;
+    autoSwitch.classList.toggle("checked", on);
+    autoSwitch.setAttribute("aria-checked", String(on));
+  }
+
+  const busy = !!state.connectionBusy;
+  const allowSerial = conn.allow_serial !== false;
+  const portSelect = document.getElementById("portSelect");
+  const selectedPort = portSelect ? portSelect.value : "";
+  const canConnect = linkState === "connected" && !isSim
+    ? Boolean(selectedPort && selectedPort !== conn.port)
+    : true;
+  if (connectBtn) connectBtn.disabled = busy || !allowSerial || !canConnect;
+  if (disconnectBtn) {
+    disconnectBtn.disabled = busy || (
+      linkState !== "connected" && linkState !== "reconnecting" && linkState !== "connecting"
+    );
+  }
+  if (simBtn) simBtn.disabled = busy || (linkState === "connected" && isSim);
+  if (portSelect) portSelect.disabled = busy || !allowSerial;
+
+  document.querySelectorAll(".node-gated").forEach((panel) => {
+    panel.inert = !conn.connected;
+  });
+
+  const candidates = state.lastPorts || [];
+  const candidate = candidates.find((p) => p.is_pico) || candidates.find((p) => p.likely_pico);
+  let hintText = "";
+  if (!allowSerial) {
+    hintText = "启动参数 --simulate-only 已锁定纯仿真模式，如需真机请去掉该参数重启。";
+  } else if (!conn.connected && candidate) {
+    hintText = `检测到候选节点 ${candidate.device}，可点击「连接」接入（无需重启服务）。`;
+  } else if (conn.connected && isSim && candidate) {
+    hintText = `检测到真机 ${candidate.device}，点击「连接」即可从仿真切换到真实硬件。`;
+  } else if (conn.connected && isSim) {
+    hintText = "当前为内置仿真节点，插入 Pico 后可在此一键切换真机。";
+  } else if (!conn.connected && !candidate) {
+    hintText = "未检测到串口设备：插入 Pico 后会自动出现，也可点击 SCAN 重新扫描。";
+  }
+  if (hint) hint.textContent = hintText;
+
+  if (errEl) {
+    if (conn.last_error) {
+      errEl.textContent = conn.last_error;
+      errEl.style.display = "block";
+    } else {
+      errEl.textContent = "";
+      errEl.style.display = "none";
+    }
+  }
+}
+
+async function connectionAction(path, body, label) {
+  state.connectionBusy = true;
+  renderNodeLink(state.lastConn || {}, null);
+  try {
+    const res = await api(path, "POST", body || {});
+    if (res.snapshot) {
+      applyState(res.snapshot, null, null, null, null, res.ports || null);
+    }
+    appendTerminalLine(`${label} ✓`, "res");
+  } catch (err) {
+    appendTerminalLine(`${label} 失败: ${err.message}`, "err");
+    appendChat("assistant", `${label} 失败：${err.message}`);
+  } finally {
+    state.connectionBusy = false;
+    await refreshState();
+  }
+}
+
+function setupNodeLink() {
+  document.getElementById("nodeConnectBtn")?.addEventListener("click", () => {
+    const port = document.getElementById("portSelect")?.value || null;
+    connectionAction(
+      "/api/connection/connect",
+      { port, simulate: false },
+      port ? `连接节点 ${port}` : "连接节点（自动探测）"
+    );
+  });
+
+  document.getElementById("nodeSimBtn")?.addEventListener("click", () => {
+    connectionAction("/api/connection/connect", { simulate: true }, "切换到仿真节点");
+  });
+
+  document.getElementById("nodeDisconnectBtn")?.addEventListener("click", () => {
+    connectionAction("/api/connection/disconnect", {}, "断开节点");
+  });
+
+  document.getElementById("portsRefreshBtn")?.addEventListener("click", async () => {
+    try {
+      const data = await api("/api/ports?refresh=true");
+      renderPortOptions(data.ports, state.lastConn || {});
+      renderNodeLink(state.lastConn || {}, null);
+    } catch (err) {
+      appendTerminalLine(`端口扫描失败: ${err.message}`, "err");
+    }
+  });
+
+  // Selecting another port while connected re-enables the connect button (hot switch)
+  document.getElementById("portSelect")?.addEventListener("change", () => {
+    renderNodeLink(state.lastConn || {}, null);
+  });
+
+  const autoSwitch = document.getElementById("autoReconnectSwitch");
+  const toggleAuto = () => {
+    const isOn = !!autoSwitch?.classList.contains("checked");
+    autoSwitch?.classList.toggle("checked", !isOn);
+    connectionAction("/api/connection/auto", { enabled: !isOn }, `自动重连${!isOn ? "开启" : "关闭"}`);
+  };
+  autoSwitch?.addEventListener("click", toggleAuto);
+  autoSwitch?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleAuto();
+    }
+  });
+}
+
 /* Master State Application */
-function applyState(snap, history = null, events = null, modes = null, sheets = null) {
+function applyState(snap, history = null, events = null, modes = null, sheets = null, ports = null) {
   const conn = snap.connection || {};
   const tel = snap.telemetry || {};
 
   const chip = document.getElementById("connChip");
+  const linkState = conn.state || (conn.connected ? "connected" : "disconnected");
   chip.classList.toggle("online", !!conn.connected);
-  document.getElementById("connText").textContent = conn.connected
-    ? `ONLINE (${conn.mode?.toUpperCase()})`
-    : "OFFLINE";
+  chip.classList.toggle("warn", !conn.connected && (linkState === "reconnecting" || linkState === "connecting"));
+  let connLabel = "OFFLINE";
+  if (conn.connected) {
+    connLabel = `ONLINE (${(conn.mode || "serial").toUpperCase()})`;
+  } else if (linkState === "reconnecting") {
+    connLabel = "RECONNECTING";
+  } else if (linkState === "connecting") {
+    connLabel = "CONNECTING";
+  }
+  document.getElementById("connText").textContent = connLabel;
   document.getElementById("nodeInfo").textContent =
-    `${conn.port || "--"} // ${conn.node_info || "Waiting for hardware node..."}`;
+    `${conn.port || (conn.mode === "simulated" ? "SIM-PICO-01" : "--")} // ${conn.node_info || "Waiting for hardware node..."}`;
+
+  document.body.classList.toggle("node-offline", !conn.connected);
+  renderNodeLink(conn, ports);
 
   const activeMode = getAuthoritativeValue("mode", snap.workstation?.active_mode || "standard");
   document.getElementById("activeModeBadge").textContent = activeMode.toUpperCase();
@@ -661,7 +904,7 @@ async function refreshState() {
 
   try {
     const data = await api("/api/state");
-    applyState(data.snapshot, data.history, data.events, data.modes, data.sheets);
+    applyState(data.snapshot, data.history, data.events, data.modes, data.sheets, data.ports);
   } catch (err) {
     console.error("Failed to refresh state:", err);
   } finally {
@@ -672,6 +915,10 @@ async function refreshState() {
 async function sendCommand(text) {
   if (!text.trim()) return;
   appendChat("user", text);
+  if (state.lastConn && !state.lastConn.connected) {
+    appendChat("assistant", "节点当前离线，请先在「00 // 节点链路」面板中连接串口，或切换到仿真节点。");
+    return;
+  }
   try {
     const res = await api("/api/command", "POST", { text });
     appendChat("assistant", res.reply);
@@ -744,7 +991,7 @@ function setupTerminalDrawer() {
     } else if (e.key === "Tab") {
       e.preventDefault();
       const current = input.value.trim();
-      const candidates = ["help", "ping", "info", "devices", "device", "apps", "app", "auto", "piano", "ls", "cd", "pwd", "cat", "put", "get", "mkdir", "rm", "mv", "reboot", "send", "clear"];
+      const candidates = ["help", "ping", "info", "ports", "connect", "disconnect", "devices", "device", "apps", "app", "auto", "piano", "ls", "cd", "pwd", "cat", "put", "get", "mkdir", "rm", "mv", "reboot", "send", "clear"];
       const match = candidates.find((c) => c.startsWith(current.toLowerCase()));
       if (match) input.value = match + " ";
     } else if (e.key === "ArrowUp") {
@@ -778,12 +1025,17 @@ document.querySelectorAll(".chip-btn[data-cmd]").forEach((chip) => {
 });
 
 document.getElementById("refreshBtn")?.addEventListener("click", async () => {
-  await api("/api/poll", "POST");
+  try {
+    await api("/api/poll", "POST");
+  } catch (err) {
+    appendTerminalLine(`同步失败: ${err.message}`, "err");
+  }
   await refreshState();
 });
 
 setupInstrumentRack();
 setupTerminalDrawer();
+setupNodeLink();
 
 appendChat("assistant", "米露莉安已就位～✨ 纯白实验室控制台与拟物乐器台已全部装载完成！点击琴键或音效垫，听听桌上的蜂鸣器唱歌吧～");
 refreshState();

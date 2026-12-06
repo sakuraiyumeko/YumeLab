@@ -53,23 +53,45 @@ class PianoPlayRequest(BaseModel):
     sheet: str
 
 
+class ConnectionRequest(BaseModel):
+    port: Optional[str] = None
+    simulate: Optional[bool] = None
+    auto_reconnect: Optional[bool] = None
+
+
+class AutoReconnectRequest(BaseModel):
+    enabled: bool
+
+
 def create_app(
     hub: Optional[WorkstationHub] = None,
     port: Optional[str] = None,
     simulate: bool = True,
     poll_interval: float = 1.0,
+    auto_reconnect: bool = True,
+    allow_serial: bool = True,
 ) -> FastAPI:
     owned_hub = hub is None
-    active_hub = hub or WorkstationHub(port=port, simulate=simulate, poll_interval=poll_interval)
+    active_hub = hub or WorkstationHub(
+        port=port,
+        simulate=simulate,
+        poll_interval=poll_interval,
+        auto_reconnect=auto_reconnect,
+        allow_serial=allow_serial,
+    )
     commander = WorkstationCommander(active_hub)
     cli_bridge = WebCLIBridge(active_hub)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if owned_hub:
+            # A missing node is not fatal: the hub keeps waiting for a hot-plug
             active_hub.start()
         elif active_hub.core is None:
-            active_hub.connect()
+            try:
+                active_hub.connect()
+            except Exception:
+                pass
         try:
             yield
         finally:
@@ -93,7 +115,11 @@ def create_app(
     @app.get("/api/health")
     def health():
         snap = active_hub.get_snapshot()
-        return {"ok": True, "connection": snap.get("connection")}
+        return {
+            "ok": True,
+            "connection": snap.get("connection"),
+            "polling_paused": active_hub.is_polling_paused(),
+        }
 
     @app.get("/api/state")
     def get_state():
@@ -103,10 +129,55 @@ def create_app(
             "events": active_hub.get_events(limit=25),
             "modes": active_hub.get_modes(),
             "sheets": active_hub.get_piano_sheets(),
+            "ports": active_hub.list_ports(),
         }
+
+    @app.get("/api/connection")
+    def get_connection():
+        try:
+            return {"ok": True, **active_hub.get_connection_info()}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.get("/api/ports")
+    def list_serial_ports(refresh: bool = False):
+        try:
+            return {"ok": True, "ports": active_hub.list_ports(force=refresh)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/connection/connect")
+    def connect_node(body: Optional[ConnectionRequest] = None):
+        request_body = body or ConnectionRequest()
+        try:
+            if request_body.auto_reconnect is not None:
+                active_hub.set_auto_reconnect(request_body.auto_reconnect)
+            snapshot = active_hub.connect(port=request_body.port, simulate=request_body.simulate)
+            return {"ok": True, "snapshot": snapshot, "ports": active_hub.list_ports()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.post("/api/connection/disconnect")
+    def disconnect_node():
+        try:
+            return {"ok": True, "snapshot": active_hub.disconnect()}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/connection/auto")
+    def set_auto_reconnect(body: AutoReconnectRequest):
+        try:
+            return {"ok": True, "snapshot": active_hub.set_auto_reconnect(body.enabled)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
 
     @app.post("/api/poll")
     def force_poll():
+        if active_hub.is_polling_paused():
+            # A CLI command / file transfer owns the serial link right now
+            return {"ok": True, "paused": True, "snapshot": active_hub.get_snapshot()}
         try:
             return {"ok": True, "snapshot": active_hub.poll_once()}
         except Exception as exc:

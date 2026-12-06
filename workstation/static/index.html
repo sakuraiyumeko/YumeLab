@@ -33,8 +33,43 @@
 
     <!-- Main 3-Column Light Workbench Grid -->
     <main class="lab-main-grid">
-      <!-- Left Column: Telemetry & Workspace Scene Presets -->
+      <!-- Left Column: Node Link, Telemetry & Workspace Scene Presets -->
       <section class="col-stack">
+        <!-- Hot-plug Node Link Panel -->
+        <div class="panel" id="nodePanel">
+          <div class="panel-head">
+            <span class="title-badge"><span class="badge-dot" id="nodeBadgeDot"></span>00 // 节点链路 NODE LINK · HOT-PLUG</span>
+            <button class="chip-btn" id="portsRefreshBtn" style="padding: 3px 8px;">SCAN</button>
+          </div>
+
+          <div class="node-link-row">
+            <div class="node-state-block">
+              <span class="node-state-pill offline" id="nodeStatePill">OFFLINE</span>
+              <span class="node-state-desc" id="nodeStateText">等待节点接入…</span>
+            </div>
+            <span class="node-link-meta" id="nodeMeta">--</span>
+          </div>
+
+          <div class="node-controls">
+            <select id="portSelect" class="sheet-select node-port-select">
+              <option value="">自动检测可用端口</option>
+            </select>
+            <div class="node-btn-row">
+              <button class="chip-btn primary-chip" id="nodeConnectBtn">连接</button>
+              <button class="chip-btn" id="nodeDisconnectBtn">断开</button>
+              <button class="chip-btn" id="nodeSimBtn">仿真节点</button>
+            </div>
+          </div>
+
+          <div class="node-auto-row">
+            <span>掉线自动重连</span>
+            <span class="switch-pill switch-sm" id="autoReconnectSwitch" role="switch" aria-label="掉线自动重连" aria-checked="true" tabindex="0"></span>
+          </div>
+
+          <div class="node-hint" id="nodeHint"></div>
+          <div class="node-error" id="nodeError" style="display: none;"></div>
+        </div>
+
         <div class="panel">
           <div class="panel-head">
             <span class="title-badge"><span class="badge-dot"></span>01 // 环境与硬件遥测 TELEMETRY</span>
@@ -70,7 +105,7 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel node-gated">
           <div class="panel-head">
             <span class="title-badge"><span class="badge-dot"></span>02 // 工作站预设模式 SCENE MODES</span>
           </div>
@@ -78,7 +113,7 @@
         </div>
 
         <!-- Simulator Injection (Shown only when in Simulated mode) -->
-        <div class="panel" id="simPanel" style="display: none;">
+        <div class="panel node-gated" id="simPanel" style="display: none;">
           <div class="panel-head">
             <span class="title-badge"><span class="badge-dot" style="background: var(--accent-amber);"></span>03 // 纯软件仿真注入 SIMULATOR</span>
             <button class="chip-btn" id="simWaveBtn" style="padding: 2px 8px;">AUTO WAVE</button>
@@ -104,7 +139,7 @@
 
       <!-- Center Column: Physical Instrument Rack (Audio Piano & SFX Pads & Real Switches) -->
       <section class="col-stack">
-        <div class="panel">
+        <div class="panel node-gated">
           <div class="panel-head">
             <span class="title-badge"><span class="badge-dot" style="background: var(--accent-teal);"></span>04 // 实体拟物控制台 INSTRUMENT RACK</span>
             <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: 600;">ACTIVE BUZZER & PASSIVE PWM</span>
@@ -203,7 +238,7 @@
         </div>
 
         <!-- Raw Detailed Entities Inspection (Compact Details) -->
-        <div class="panel">
+        <div class="panel node-gated">
           <div class="panel-head">
             <span class="title-badge"><span class="badge-dot"></span>05 // 设备与自动化微调 DEVICES & APPS</span>
           </div>
@@ -267,7 +302,7 @@
       </div>
       <div class="term-input-row">
         <span class="term-prompt">YumeCore:/ $</span>
-        <input type="text" id="termInput" placeholder="输入命令，例如: ping / info / devices / apps / device write led state TOGGLE..." autocomplete="off" />
+        <input type="text" id="termInput" placeholder="输入命令，例如: ports / connect COM7 / disconnect / devices / device write led state TOGGLE..." autocomplete="off" />
       </div>
     </div>
   </aside>
